@@ -1,4 +1,4 @@
-name: C Build
+name: C Build and Test
 
 on:
   push:
@@ -7,18 +7,37 @@ on:
     branches: [ "master" ]
 
 jobs:
-  build:
+  build-and-test:
     runs-on: ubuntu-latest
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v3
+      uses: actions/checkout@v4
+
+    - name: Install dependencies
+      run: sudo apt-get update && sudo apt-get install -y build-essential libssl-dev python3 curl
+
+    - name: Build server and clients
+      run: make server client
+
+    - name: Run unit tests
+      run: make test-unit
+
+    - name: Run config fuzz smoke test
+      run: make test-fuzz
+
+    - name: Run integration test suite
+      run: python3 tests/test_integration.py
+
+  sanitizers:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
 
     - name: Install dependencies
       run: sudo apt-get update && sudo apt-get install -y build-essential libssl-dev
 
-    - name: Build project
-      run: make
-
-    - name: Run test suite
-      run: ./run_tests.sh
+    - name: Build and run ASan + UBSan unit tests
+      run: make asan && ./tests/test_unit
