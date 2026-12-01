@@ -1,146 +1,123 @@
-### Tiny TLS Proxy
+# TTP — Tiny TLS Proxy
 
-A multi-client transparent TLS proxy with rate limiting, designed to demonstrate secure communication using OpenSSL. The project securely forwards traffic between clients and backend servers with TLS encryption.
+An event-driven, non-blocking, TLS-terminating TCP proxy written in C11 using POSIX sockets, Linux `epoll`, and OpenSSL 3.x.
 
-## Features
+## What TTP Is (and Is Not)
 
-- **TLS encryption** for secure communication using OpenSSL
-- **Rate limiting** to control client bandwidth usage
-- **Multi-client handling with threads**
-- **Dynamic message exchange**: Reads and writes data over a network connection
-- **Real-time message processing between client and server**
-- **Go-based client for concurrent request testing**
+- **What it is**: A lightweight, resource-bounded TLS-terminating TCP proxy (`Client <--TLS--> TTP <--TCP--> Upstream`) with IPv4/IPv6 support, bounded ring-buffer backpressure, half-close propagation, pre-handshake connection rate limiting, optional mTLS, SNI certificate selection, ALPN, bandwidth throttling, and `SIGHUP` certificate reload.
+- **What it is not**: An HTTP-aware L7 router/load-balancer, nor a full service-mesh control plane. It forwards raw TCP byte streams after terminating TLS.
 
-## Inspirations
+## Architecture
 
-- **[Tiny TLS Proxy](https://github.com/Theldus/ttp)**: This project was inspired by the [Tiny TLS Proxy](https://github.com/Theldus/ttp), emphasizing a straightforward but secure implementation.
-- **Reddit Post**: Design and implementation ideas were guided by a [Reddit discussion on C network programming](https://www.reddit.com/r/networking/comments/xxxxxx).
+```
+Client (TLS 1.2/1.3)
+  │
+  ▼
+[Listener: epoll + SO_REUSEPORT]
+  │  ├─ Pre-handshake per-IP rate limiter (bounded open-addressed table)
+  │  └─ Active connection cap
+  ▼
+[Per-Connection State Machine]
+  │  1. CONN_TLS_HANDSHAKE    (bounded deadline, SNI, ALPN, optional mTLS)
+  │  2. CONN_UPSTREAM_CONNECT (non-blocking TCP connect + deadline)
+  │  3. CONN_FORWARDING       (c2u / u2c bounded ring buffers, WANT_READ/WANT_WRITE)
+  │  4. CONN_SHUTTING_DOWN    (close_notify / SHUT_WR half-close + linger timeout)
+  ▼
+Upstream TCP Backend
+```
 
-## Installation
+## Prerequisites
 
-1. Clone the repository:
+- GCC or Clang with C11 support
+- OpenSSL development headers (`libssl-dev`)
+- GNU Make
+- Python 3 + `curl` + `openssl` CLI (for integration tests)
+- Go (optional, for `go-client`)
 
-   ```bash
-   git clone https://github.com/KidusAlemayehu/ttp_multiclient.git
-   cd ttp_multiclient
-   ```
-
-
-2. Compile the project:
-   ```bash
-   make
-   ```
-
-## Usage
-
-### Running the Server
-
-Start the server:
+## Building
 
 ```bash
-./ttp_server
+make server          # Build ttp_server
+make client          # Build ssl_client (C test client)
+make all             # Build server, C client, and Go client
+make asan            # Build with AddressSanitizer + UndefinedBehaviorSanitizer
 ```
 
-This will launch the server, listening on port `8050` for incoming connections.
-
-### Running the Client
-
-Run the client:
+## Testing
 
 ```bash
-./ssl_client
+make test-unit                   # C unit tests (config, ring buffer, IP extraction, rate limiter, logger)
+make test-fuzz                   # Config parser fuzz smoke test (500 malformed/random inputs)
+python3 tests/test_integration.py # End-to-end tests (curl, 100MB download, half-close, IPv6, SNI, mTLS, SIGHUP, bandwidth, concurrency)
+./run_tests.sh                   # Run full build + unit + fuzz + integration suite
 ```
 
-This client connects to the server and dynamically sends and receives data over the network. It simulates concurrent client connections and rate-limiting behavior.
+## Certificates
 
-### Go Client (for Concurrent Requests)
-
-You can also test concurrent requests using the Go client:
-
-1. Run the Go client:
-   ```bash
-   ./ssl_client_go
-   ```
-
-This client will send concurrent requests with different messages to the server to test its handling of multiple client connections.
-
-## Project Structure
-
-```
-ttp_multiclient/
-├── src/               # Server source code
-├── client/            # C Client source code
-├── go-client/         # Go Client for concurrent requests
-├── include/           # Header files
-├── certs/             # TLS certificates (excluded in .gitignore)
-├── README.md          # Project documentation
-├── Makefile           # Build instructions
-└── .gitignore         # Ignored files
-```
-
-## SSL Certificates
-
-To use TLS encryption, generate a certificate (`server.crt`) and a private key (`server.key`):
+Generate a self-signed test certificate with SANs (kept outside Git):
 
 ```bash
-openssl genpkey -algorithm RSA -out server.key
-openssl req -new -key server.key -out server.csr
-openssl x509 -req -in server.csr -signkey server.key -out server.crt
+mkdir -p certs
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout certs/server.key -out certs/server.crt -days 30 \
+  -subj "/CN=localhost" \
+  -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
 ```
 
-Place these files in the `certs/` directory.
+## Usage & Configuration
 
-## Makefile
+Run with CLI flags:
 
-The project is built using `make`. The Makefile supports building the server and client applications.
-
-```makefile
-# Compiler and flags for C programs
-CC = gcc
-CFLAGS = -Wall -Wextra -Iinclude
-LDFLAGS = -lssl -lcrypto
-
-# Server source files
-SRC = src/main.c src/socket_utils.c src/logger.c src/connection.c
-OBJ = $(SRC:.c=.o)
-SERVER_TARGET = ttp_server
-
-# C client
-CLIENT_SRC = client/client.c
-CLIENT_TARGET = ssl_client
-
-# Go client
-GO_CLIENT_SRC = go-client/client.go
-GO_CLIENT_TARGET = ssl_client_go
-
-all: $(SERVER_TARGET) $(CLIENT_TARGET) $(GO_CLIENT_TARGET)
-
-# Build server
-$(SERVER_TARGET): $(OBJ)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
-
-# Build C client
-$(CLIENT_TARGET): $(CLIENT_SRC)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
-
-# Build Go client
-$(GO_CLIENT_TARGET): $(GO_CLIENT_SRC)
-	GOOS=$(shell uname -s | tr A-Z a-z) GOARCH=amd64 go build -o $@ $^
-
-# Clean up
-clean:
-	rm -f $(OBJ) $(SERVER_TARGET) $(CLIENT_TARGET) $(GO_CLIENT_TARGET)
-
+```bash
+./ttp_server -l 0.0.0.0:8443 -u 127.0.0.1:9000 -C certs/server.crt -K certs/server.key
 ```
+
+Or with a `key = value` configuration file (`-c ttp.conf`):
+
+```ini
+listen_host = ::
+listen_port = 8443
+upstream_host = 127.0.0.1
+upstream_port = 9000
+
+cert_file = /etc/ttp/server.crt
+key_file = /etc/ttp/server.key
+# Optional mTLS
+# ca_file = /etc/ttp/ca.crt
+# require_client_cert = true
+# Optional SNI (hostname,cert_path,key_path)
+# sni = api.example.com,/etc/ttp/api.crt,/etc/ttp/api.key
+# alpn = http/1.1
+
+min_tls_version = 1.2
+max_connections = 1024
+handshake_timeout_ms = 10000
+connect_timeout_ms = 5000
+idle_timeout_ms = 60000
+linger_timeout_ms = 5000
+
+rate_limit_max = 100
+rate_limit_window_sec = 60
+bandwidth_bps = 0
+
+workers = 1
+buffer_size = 32768
+log_level = info
+# run_user = nobody
+# run_group = nogroup
+```
+
+### Signals
+
+- `SIGINT` / `SIGTERM`: Graceful shutdown (closes listeners, drains connections, logs counters).
+- `SIGHUP`: Reloads TLS certificates and SNI contexts without dropping established connections.
+
+## Resource Limits & Security
+
+- **TLS**: Enforces TLS 1.2+ (`min_tls_version = 1.2` or `1.3`), modern AEAD ciphers, no compression, and zero payload logging.
+- **Memory**: Each connection allocates two fixed-size ring buffers (`2 * buffer_size`, default 64 KiB/conn). The pre-handshake rate limiter uses a fixed 4096-slot table with window expiration and LRU eviction.
+- **Known Limitations**: Linux `epoll` is used for the event loop (`src/event_epoll.c`). `mTLS` and SNI reloading are supported on `SIGHUP`, while changing `listen_port` or `workers` requires a restart.
 
 ## License
 
-MIT License
-
-Copyright (c) 2025 Kidus Alemayehu
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+MIT License — Copyright (c) 2025-2026 Kidus Alemayehu.
